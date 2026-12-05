@@ -1,276 +1,390 @@
+"""
+KG embedding benchmark: TransE, DistMult, RotatE (+ TorusE-L1) on controlled relation patterns.
+
+Checks included:
+- Negative sampling avoids TRAIN triples only (no test leakage).
+- One shared entity pool; held-out triples (symmetry, inversion, composition) always have
+  their supporting facts in train.
+- Head AND tail prediction, filtered ranking, ties get the average rank.
+- Direction accuracy on `advises` (antisymmetry check): score(h,r,t) > score(t,r,h)? Ties count 0.5.
+- Relation-blind sanity check: rank t for (h, WRONG relation, ?). High MRR => relation is ignored.
+- Several seeds, mean +- std. Each seed regenerates the dataset too.
+
+Usage:
+    python benchmark.py                      # 5 seeds, 600 epochs
+    python benchmark.py --seeds 3 --epochs 300 --out results.md
+"""
+import argparse
 import random
+import statistics as st
 from collections import defaultdict
+
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
+# ==========================================
+# 1. MODELS  (score: higher = more plausible)
+# ==========================================
 
-# ==========================================
-# 1. MODELS: TransE, DistMult, RotatE
-# ==========================================
 
 class TransE(nn.Module):
-    def __init__(self, num_entities: int, num_relations: int, dim: int = 64, norm: int = 1, margin: float = 2.0):
+    def __init__(self, n_ent, n_rel, dim=64, norm=1, margin=2.0):
         super().__init__()
-        self.norm = norm
-        self.margin = margin
-        self.ent_emb = nn.Embedding(num_entities, dim)
-        self.rel_emb = nn.Embedding(num_relations, dim)
-
-        bound = 6.0 / (dim ** 0.5)
+        self.norm, self.margin = norm, margin
+        self.ent_emb = nn.Embedding(n_ent, dim)
+        self.rel_emb = nn.Embedding(n_rel, dim)
+        bound = 6.0 / dim**0.5
         nn.init.uniform_(self.ent_emb.weight, -bound, bound)
         nn.init.uniform_(self.rel_emb.weight, -bound, bound)
-        self.normalize_entities()
 
     @torch.no_grad()
     def normalize_entities(self):
         self.ent_emb.weight.data = F.normalize(self.ent_emb.weight.data, p=2, dim=-1)
 
-    def score(self, h: torch.Tensor, r: torch.Tensor, t: torch.Tensor) -> torch.Tensor:
-        # Higher score = more plausible triple (return negative distance)
+    def score(self, h, r, t):
         return -torch.norm(self.ent_emb(h) + self.rel_emb(r) - self.ent_emb(t), p=self.norm, dim=-1)
 
-    def loss(self, pos: torch.Tensor, neg: torch.Tensor) -> torch.Tensor:
+    def loss(self, pos, neg):
         self.normalize_entities()
-        num_pos = pos.size(0)
-        num_neg = neg.size(0) // num_pos
-
-        pos_dist = -self.score(pos[:, 0], pos[:, 1], pos[:, 2]).unsqueeze(1)
-        neg_dist = -self.score(neg[:, 0], neg[:, 1], neg[:, 2]).view(num_pos, num_neg)
-        return torch.clamp(self.margin + pos_dist - neg_dist, min=0.0).mean()
+        return margin_loss(self, pos, neg, self.margin)
 
 
 class DistMult(nn.Module):
-    def __init__(self, num_entities: int, num_relations: int, dim: int = 64, reg_weight: float = 1e-3):
+    def __init__(self, n_ent, n_rel, dim=64, reg_weight=1e-3):
         super().__init__()
         self.reg_weight = reg_weight
-        self.ent_emb = nn.Embedding(num_entities, dim)
-        self.rel_emb = nn.Embedding(num_relations, dim)
+        self.ent_emb = nn.Embedding(n_ent, dim)
+        self.rel_emb = nn.Embedding(n_rel, dim)
         nn.init.xavier_uniform_(self.ent_emb.weight)
         nn.init.xavier_uniform_(self.rel_emb.weight)
 
-    def score(self, h: torch.Tensor, r: torch.Tensor, t: torch.Tensor) -> torch.Tensor:
-        # Bilinear dot product <h, r, t> (inherently symmetric)
+    def score(self, h, r, t):
         return torch.sum(self.ent_emb(h) * self.rel_emb(r) * self.ent_emb(t), dim=-1)
 
-    def loss(self, pos: torch.Tensor, neg: torch.Tensor) -> torch.Tensor:
-        num_pos = pos.size(0)
-        num_neg = neg.size(0) // num_pos
-
-        pos_score = self.score(pos[:, 0], pos[:, 1], pos[:, 2]).unsqueeze(1)
-        neg_score = self.score(neg[:, 0], neg[:, 1], neg[:, 2]).view(num_pos, num_neg)
-
-        base_loss = F.softplus(-pos_score).mean() + F.softplus(neg_score).mean()
-        reg = self.reg_weight * (
-            self.ent_emb.weight.norm(p=2).pow(2) + self.rel_emb.weight.norm(p=2).pow(2)
-        ) / num_pos
-        return base_loss + reg
+    def loss(self, pos, neg):
+        n_pos = pos.size(0)
+        n_neg = neg.size(0) // n_pos
+        pos_s = self.score(pos[:, 0], pos[:, 1], pos[:, 2])
+        neg_s = self.score(neg[:, 0], neg[:, 1], neg[:, 2])
+        base = F.softplus(-pos_s).mean() + F.softplus(neg_s).mean()
+        reg = self.reg_weight * (self.ent_emb.weight.pow(2).sum() + self.rel_emb.weight.pow(2).sum()) / n_pos
+        return base + reg
 
 
 class RotatE(nn.Module):
-    def __init__(self, num_entities: int, num_relations: int, dim: int = 64, margin: float = 3.0):
+    def __init__(self, n_ent, n_rel, dim=64, margin=3.0):
         super().__init__()
-        self.dim = dim
         self.margin = margin
-        # Complex space: real and imaginary parts -> 2 * dim
-        self.ent_emb = nn.Embedding(num_entities, dim * 2)
-        # Relations modeled as element-wise rotations on the unit circle
-        self.rel_phase = nn.Embedding(num_relations, dim)
-
-        bound = 6.0 / (dim ** 0.5)
-        nn.init.uniform_(self.ent_emb.weight, -bound, bound)
+        self.ent_emb = nn.Embedding(n_ent, dim * 2)  # [re | im]
+        self.rel_phase = nn.Embedding(n_rel, dim)
+        # Init range from the original RotatE paper: (gamma + eps) / dim
+        r = (margin + 2.0) / dim
+        nn.init.uniform_(self.ent_emb.weight, -r, r)
         nn.init.uniform_(self.rel_phase.weight, -torch.pi, torch.pi)
 
-    def score(self, h: torch.Tensor, r: torch.Tensor, t: torch.Tensor) -> torch.Tensor:
-        h_emb = self.ent_emb(h)
-        t_emb = self.ent_emb(t)
+    def score(self, h, r, t):
+        h_re, h_im = torch.chunk(self.ent_emb(h), 2, dim=-1)
+        t_re, t_im = torch.chunk(self.ent_emb(t), 2, dim=-1)
         phase = self.rel_phase(r)
-
-        h_re, h_im = torch.chunk(h_emb, 2, dim=-1)
-        t_re, t_im = torch.chunk(t_emb, 2, dim=-1)
         r_re, r_im = torch.cos(phase), torch.sin(phase)
+        d_re = h_re * r_re - h_im * r_im - t_re
+        d_im = h_re * r_im + h_im * r_re - t_im
+        return -torch.sqrt(d_re.pow(2) + d_im.pow(2) + 1e-9).sum(dim=-1)
 
-        # Complex Hadamard product: (h_re + i*h_im) * (r_re + i*r_im)
-        rot_re = h_re * r_re - h_im * r_im
-        rot_im = h_re * r_im + h_im * r_re
+    def loss(self, pos, neg):
+        return margin_loss(self, pos, neg, self.margin)
 
-        diff_re = rot_re - t_re
-        diff_im = rot_im - t_im
-        dist = torch.sqrt(diff_re.pow(2) + diff_im.pow(2) + 1e-9).sum(dim=-1)
-        return -dist
 
-    def loss(self, pos: torch.Tensor, neg: torch.Tensor) -> torch.Tensor:
-        num_pos = pos.size(0)
-        num_neg = neg.size(0) // num_pos
+class TorusE(nn.Module):
+    """Simplified TorusE: L1 distance on the torus [0,1)^d (not the paper's exact training setup)."""
 
-        pos_dist = -self.score(pos[:, 0], pos[:, 1], pos[:, 2]).unsqueeze(1)
-        neg_dist = -self.score(neg[:, 0], neg[:, 1], neg[:, 2]).view(num_pos, num_neg)
-        return torch.clamp(self.margin + pos_dist - neg_dist, min=0.0).mean()
+    def __init__(self, n_ent, n_rel, dim=64, margin=2.0):
+        super().__init__()
+        self.margin = margin
+        self.ent_emb = nn.Embedding(n_ent, dim)
+        self.rel_emb = nn.Embedding(n_rel, dim)
+        nn.init.uniform_(self.ent_emb.weight, 0.0, 1.0)
+        nn.init.uniform_(self.rel_emb.weight, 0.0, 1.0)
+
+    def score(self, h, r, t):
+        x = torch.remainder(self.ent_emb(h) + self.rel_emb(r) - self.ent_emb(t), 1.0)
+        return -torch.minimum(x, 1.0 - x).sum(dim=-1)
+
+    def loss(self, pos, neg):
+        return margin_loss(self, pos, neg, self.margin)
+
+
+def margin_loss(model, pos, neg, margin):
+    n_pos = pos.size(0)
+    n_neg = neg.size(0) // n_pos
+    pos_d = -model.score(pos[:, 0], pos[:, 1], pos[:, 2]).unsqueeze(1)
+    neg_d = -model.score(neg[:, 0], neg[:, 1], neg[:, 2]).view(n_pos, n_neg)
+    return torch.clamp(margin + pos_d - neg_d, min=0.0).mean()
 
 
 # ==========================================
-# 2. MULTI-PATTERN BENCHMARK DATASET
+# 2. DATASET: shared entity pool, 4 patterns
 # ==========================================
 
-def build_pattern_dataset():
+REL = {"is_colleague": 0, "advises": 1, "advised_by": 2, "works_in": 3, "located_in": 4, "based_in": 5}
+PATTERN = {
+    "is_colleague": "symmetry",
+    "advised_by": "inversion (of advises)",
+    "based_in": "composition (works_in o located_in)",
+}
+
+
+def build_dataset(seed, n_entities=400, n_labs=30, n_cities=10, n_pairs=300, test_frac=0.3):
     """
-    Controlled KG benchmark testing 4 core relation patterns:
-    1) Symmetry:      is_colleague(A, B) <-> is_colleague(B, A)
-    2) Antisymmetry:  advises(A, B) -> NOT advises(B, A)
-    3) Inversion:     advises(A, B) <-> advised_by(B, A)
-    4) Composition:   works_in(A, Lab) & located_in(Lab, City) -> based_in(A, City)
+    Held-out triples (test) always have their 'support' in train:
+      symmetry:    (a, is_colleague, b) in train  ->  test (b, is_colleague, a)
+      inversion:   (p, advises, s)      in train  ->  test (s, advised_by, p)
+      composition: works_in + located_in in train ->  test (person, based_in, city)
     """
-    train, test = [], []
+    rng = random.Random(seed)
+    ids = list(range(n_entities))
+    rng.shuffle(ids)
+    cities = ids[:n_cities]
+    labs = ids[n_cities : n_cities + n_labs]
+    people = ids[n_cities + n_labs :]  # appear in ALL person-level relations
+    n_test = int(test_frac * n_pairs)
+    train, test = set(), []
 
-    # 1. Symmetric relations (10 pairs)
-    for i in range(10):
-        a, b = f"Researcher_{i}_A", f"Researcher_{i}_B"
-        train.append((a, "is_colleague", b))
-        if i < 7:
-            train.append((b, "is_colleague", a))
-        else:
-            test.append((b, "is_colleague", a))
+    # 1. symmetry
+    seen, pairs = set(), []
+    while len(pairs) < n_pairs:
+        a, b = rng.sample(people, 2)
+        if frozenset((a, b)) in seen:
+            continue
+        seen.add(frozenset((a, b)))
+        pairs.append((a, b))
+    for k, (a, b) in enumerate(pairs):
+        train.add((a, REL["is_colleague"], b))
+        (test.append if k < n_test else train.add)((b, REL["is_colleague"], a))
 
-    # 2 & 3. Antisymmetric & Inverse relations (10 pairs)
-    for i in range(10):
-        prof, student = f"Prof_{i}", f"PhD_{i}"
-        train.append((prof, "advises", student))
-        if i < 7:
-            train.append((student, "advised_by", prof))
-        else:
-            test.append((student, "advised_by", prof))
+    # 2+3. antisymmetry + inversion (never both directions of `advises`)
+    seen, pairs = set(), []
+    while len(pairs) < n_pairs:
+        p, s = rng.sample(people, 2)
+        if (p, s) in seen or (s, p) in seen:
+            continue
+        seen.add((p, s))
+        pairs.append((p, s))
+    for k, (p, s) in enumerate(pairs):
+        train.add((p, REL["advises"], s))
+        (test.append if k < n_test else train.add)((s, REL["advised_by"], p))
 
-    # 4. Composition relations (10 chains)
-    for i in range(10):
-        person, lab, city = f"Member_{i}", f"Lab_{i}", f"City_{i}"
-        train.append((person, "works_in", lab))
-        train.append((lab, "located_in", city))
-        if i < 7:
-            train.append((person, "based_in", city))
-        else:
-            test.append((person, "based_in", city))
+    # 4. composition: person -works_in-> lab -located_in-> city  =>  person -based_in-> city
+    lab_city = {lab: rng.choice(cities) for lab in labs}
+    for lab, city in lab_city.items():
+        train.add((lab, REL["located_in"], city))
+    members = rng.sample(people, n_pairs)
+    for k, person in enumerate(members):
+        lab = rng.choice(labs)
+        train.add((person, REL["works_in"], lab))
+        triple = (person, REL["based_in"], lab_city[lab])
+        (test.append if k < n_test else train.add)(triple)
 
-    all_triples = train + test
-    entities = sorted({h for h, _, _ in all_triples} | {t for _, _, t in all_triples})
-    relations = sorted({r for _, r, _ in all_triples})
-
-    ent2id = {e: i for i, e in enumerate(entities)}
-    rel2id = {r: i for i, r in enumerate(relations)}
-
-    train_ids = [(ent2id[h], rel2id[r], ent2id[t]) for h, r, t in train]
-    test_ids = [(ent2id[h], rel2id[r], ent2id[t]) for h, r, t in test]
-    return train_ids, test_ids, ent2id, rel2id
-
-
-def sample_negatives(pos_triples, num_entities: int, true_set: set, num_neg: int = 8):
-    neg = []
-    for h, r, t in pos_triples:
-        for _ in range(num_neg):
-            if random.random() < 0.5:
-                nh = random.randrange(num_entities)
-                while (nh, r, t) in true_set:
-                    nh = random.randrange(num_entities)
-                neg.append((nh, r, t))
-            else:
-                nt = random.randrange(num_entities)
-                while (h, r, nt) in true_set:
-                    nt = random.randrange(num_entities)
-                neg.append((h, r, nt))
-    return neg
+    assert not (train & set(test)), "train/test overlap"
+    return sorted(train), test, n_entities, len(REL)
 
 
 # ==========================================
-# 3. FILTERED RANKING EVALUATION (MRR & Hits@K)
+# 3. NEGATIVE SAMPLING (against TRAIN only)
 # ==========================================
+
+
+def encode(t, n_ent, n_rel):
+    return (t[:, 0] * n_rel + t[:, 1]) * n_ent + t[:, 2]
+
+
+class NegSampler:
+    def __init__(self, train, n_ent, n_rel, n_neg, device):
+        self.n_ent, self.n_rel, self.n_neg = n_ent, n_rel, n_neg
+        self.keys = encode(torch.tensor(train, dtype=torch.long, device=device), n_ent, n_rel)
+
+    def __call__(self, pos):
+        m = pos.size(0) * self.n_neg
+        rep = pos.repeat_interleave(self.n_neg, dim=0)  # matches loss's view(n_pos, n_neg)
+        head = torch.rand(m, device=pos.device) < 0.5
+        neg = rep.clone()
+        bad = torch.ones(m, dtype=torch.bool, device=pos.device)
+        for _ in range(20):  # resample corruptions that happen to be true train triples
+            rnd = torch.randint(self.n_ent, (m,), device=pos.device)
+            neg[:, 0] = torch.where(bad & head, rnd, neg[:, 0])
+            neg[:, 2] = torch.where(bad & ~head, rnd, neg[:, 2])
+            bad = torch.isin(encode(neg, self.n_ent, self.n_rel), self.keys)
+            if not bad.any():
+                break
+        return neg
+
+
+# ==========================================
+# 4. EVALUATION
+# ==========================================
+
 
 @torch.no_grad()
-def evaluate_filtered(model, test_triples, all_true_triples: set, num_entities: int, device):
+def rank_triples(model, triples, n_ent, device, known_t=None, known_h=None, modes=("tail", "head"), chunk=128):
+    """Filtered ranks with average-rank tie handling. Returns (ranks, relation_ids)."""
     model.eval()
-    ranks = []
-    per_rel_rr = defaultdict(list)
-    all_candidates = torch.arange(num_entities, device=device)
+    triples = torch.tensor(triples, dtype=torch.long, device=device)
+    cand = torch.arange(n_ent, device=device)[None, :]
+    ranks, rels = [], []
+    for mode in modes:
+        for i in range(0, len(triples), chunk):
+            b = triples[i : i + chunk]
+            h, r, t = b[:, 0:1], b[:, 1:2], b[:, 2:3]
+            if mode == "tail":
+                scores, target = model.score(h, r, cand), b[:, 2]
+            else:
+                scores, target = model.score(cand, r, t), b[:, 0]
+            known = known_t if mode == "tail" else known_h
+            if known is not None:
+                rows, cols = [], []
+                for j, (hh, rr, tt) in enumerate(b.tolist()):
+                    key = (hh, rr) if mode == "tail" else (rr, tt)
+                    tgt = tt if mode == "tail" else hh
+                    for c in known[key]:
+                        if c != tgt:
+                            rows.append(j)
+                            cols.append(c)
+                if rows:
+                    scores[torch.tensor(rows), torch.tensor(cols)] = float("-inf")
+            tgt_score = scores.gather(1, target[:, None])
+            greater = (scores > tgt_score).sum(1).float()
+            equal = (scores == tgt_score).sum(1).float()
+            ranks.append(1.0 + greater + 0.5 * (equal - 1.0))
+            rels.append(b[:, 1])
+    return torch.cat(ranks), torch.cat(rels)
 
-    for h, r, t in test_triples:
-        # Tail prediction: (h, r, ?)
-        h_batch = torch.full((num_entities,), h, dtype=torch.long, device=device)
-        r_batch = torch.full((num_entities,), r, dtype=torch.long, device=device)
-        scores = model.score(h_batch, r_batch, all_candidates)
 
-        # Filter out other known true triples
-        for cand_t in range(num_entities):
-            if cand_t != t and (h, r, cand_t) in all_true_triples:
-                scores[cand_t] = -1e9
-
-        target_score = scores[t]
-        rank = int((scores > target_score).sum().item()) + 1
-        ranks.append(rank)
-        per_rel_rr[r].append(1.0 / rank)
-
-    ranks_t = torch.tensor(ranks, dtype=torch.float32)
-    return {
-        "MRR": (1.0 / ranks_t).mean().item(),
-        "Hits@1": (ranks_t <= 1).float().mean().item(),
-        "Hits@3": (ranks_t <= 3).float().mean().item(),
-        "Hits@10": (ranks_t <= 10).float().mean().item(),
-        "per_rel_mrr": {r: sum(vals) / len(vals) for r, vals in per_rel_rr.items()},
+def summarize(ranks, rels):
+    out = {
+        "MRR": (1.0 / ranks).mean().item(),
+        "Hits@1": (ranks <= 1).float().mean().item(),
+        "Hits@3": (ranks <= 3).float().mean().item(),
+        "Hits@10": (ranks <= 10).float().mean().item(),
     }
+    for r in rels.unique().tolist():
+        out[f"mrr:{r}"] = (1.0 / ranks[rels == r]).mean().item()
+    return out
+
+
+@torch.no_grad()
+def direction_accuracy(model, train, device):
+    """Fraction of `advises` triples where score(h,r,t) > score(t,r,h). Antisymmetry check."""
+    model.eval()
+    x = torch.tensor([t for t in train if t[1] == REL["advises"]], dtype=torch.long, device=device)
+    h, r, t = x[:, 0], x[:, 1], x[:, 2]
+    diff = model.score(h, r, t) - model.score(t, r, h)
+    tol = 1e-5  # float noise must not decide: a symmetric scorer (DistMult) gets ties
+    correct = (diff > tol).float() + 0.5 * (diff.abs() <= tol).float()
+    return correct.mean().item()
+
+
+@torch.no_grad()
+def relation_blind_mrr(model, test, n_ent, n_rel, device, seed):
+    """Replace the relation with a wrong one, no filtering. High MRR => relation is ignored."""
+    g = random.Random(seed + 999)
+    wrong = [(h, (r + g.randrange(1, n_rel)) % n_rel, t) for h, r, t in test]
+    ranks, _ = rank_triples(model, wrong, n_ent, device, modes=("tail",))
+    return (1.0 / ranks).mean().item()
 
 
 # ==========================================
-# 4. TRAINING & BENCHMARK RUNNER
+# 5. RUNNER
 # ==========================================
 
-def train_and_eval(model: nn.Module, train_ids, test_ids, all_true_set, num_entities, device, epochs=600):
-    model = model.to(device)
-    optimizer = torch.optim.Adam(model.parameters(), lr=0.01)
+MODELS = {
+    "TransE": lambda E, R: TransE(E, R, dim=64, norm=1, margin=2.0),
+    "DistMult": lambda E, R: DistMult(E, R, dim=64, reg_weight=1e-3),
+    "RotatE": lambda E, R: RotatE(E, R, dim=64, margin=3.0),
+    "TorusE-L1": lambda E, R: TorusE(E, R, dim=64, margin=2.0),
+}
+
+
+def run_one(name, seed, epochs, device):
+    random.seed(seed)
+    torch.manual_seed(seed)
+    train, test, E, R = build_dataset(seed)
+    all_true = set(train) | set(test)
+    known_t, known_h = defaultdict(set), defaultdict(set)
+    for h, r, t in all_true:
+        known_t[(h, r)].add(t)
+        known_h[(r, t)].add(h)
+
+    model = MODELS[name](E, R).to(device)
+    opt = torch.optim.Adam(model.parameters(), lr=0.01)
+    sampler = NegSampler(train, E, R, n_neg=8, device=device)
+    pos = torch.tensor(train, dtype=torch.long, device=device)
 
     for _ in range(epochs):
         model.train()
-        neg_ids = sample_negatives(train_ids, num_entities, all_true_set, num_neg=8)
-        pos_tensor = torch.tensor(train_ids, dtype=torch.long, device=device)
-        neg_tensor = torch.tensor(neg_ids, dtype=torch.long, device=device)
+        opt.zero_grad()
+        model.loss(pos, sampler(pos)).backward()
+        opt.step()
 
-        optimizer.zero_grad()
-        loss = model.loss(pos_tensor, neg_tensor)
-        loss.backward()
-        optimizer.step()
+    ranks, rels = rank_triples(model, test, E, device, known_t, known_h)
+    res = summarize(ranks, rels)
+    res["direction_acc"] = direction_accuracy(model, train, device)
+    res["blind_mrr"] = relation_blind_mrr(model, test, E, R, device, seed)
+    return res, len(test), E
 
-    return evaluate_filtered(model, test_ids, all_true_set, num_entities, device)
+
+def fmt(vals):
+    return f"{st.mean(vals):.3f} ± {st.pstdev(vals):.3f}" if len(vals) > 1 else f"{vals[0]:.3f}"
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--seeds", type=int, default=5)
+    ap.add_argument("--epochs", type=int, default=600)
+    ap.add_argument("--out", type=str, default=None, help="write markdown tables to this file")
+    args, _ = ap.parse_known_args()  # also works inside Jupyter/Colab
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+
+    agg = {m: defaultdict(list) for m in MODELS}
+    n_test = n_ent = 0
+    for m in MODELS:
+        for s in range(args.seeds):
+            res, n_test, n_ent = run_one(m, s, args.epochs, device)
+            for k, v in res.items():
+                agg[m][k].append(v)
+            print(f"[{m} seed={s}] MRR={res['MRR']:.3f} dir_acc={res['direction_acc']:.3f} blind={res['blind_mrr']:.3f}", flush=True)
+
+    lines = [
+        f"Setup: {n_ent} entities, {n_test} test triples x 2 directions, {args.seeds} seeds, {args.epochs} epochs. "
+        f"Random-ranking MRR is about {sum(1 / i for i in range(1, n_ent + 1)) / n_ent:.3f}.",
+        "",
+        "### Overall filtered link prediction (mean ± std over seeds)",
+        "",
+        "| Model | MRR | Hits@1 | Hits@3 | Hits@10 |",
+        "|---|---|---|---|---|",
+    ]
+    for m in MODELS:
+        a = agg[m]
+        lines.append(f"| {m} | {fmt(a['MRR'])} | {fmt(a['Hits@1'])} | {fmt(a['Hits@3'])} | {fmt(a['Hits@10'])} |")
+
+    lines += ["", "### Filtered MRR on held-out triples by pattern", "", "| Relation (pattern) | " + " | ".join(MODELS) + " |",
+              "|---|" + "---|" * len(MODELS)]
+    for rel, pat in PATTERN.items():
+        key = f"mrr:{REL[rel]}"
+        lines.append(f"| `{rel}` ({pat}) | " + " | ".join(fmt(agg[m][key]) for m in MODELS) + " |")
+
+    lines += ["", "### Sanity checks", "",
+              "| Check | " + " | ".join(MODELS) + " |", "|---|" + "---|" * len(MODELS),
+              "| Direction accuracy on `advises` (1.0 = correct direction, 0.5 = cannot tell) | "
+              + " | ".join(fmt(agg[m]["direction_acc"]) for m in MODELS) + " |",
+              "| Relation-blind MRR (wrong relation; should be LOW) | "
+              + " | ".join(fmt(agg[m]["blind_mrr"]) for m in MODELS) + " |"]
+    text = "\n".join(lines)
+    print("\n" + text)
+    if args.out:
+        with open(args.out, "w", encoding="utf-8") as f:
+            f.write(text + "\n")
 
 
 if __name__ == "__main__":
-    random.seed(42)
-    torch.manual_seed(42)
-    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-
-    train_ids, test_ids, ent2id, rel2id = build_pattern_dataset()
-    id2rel = {i: r for r, i in rel2id.items()}
-    all_true_set = set(train_ids) | set(test_ids)
-    num_entities, num_relations = len(ent2id), len(rel2id)
-
-    models = {
-        "TransE": TransE(num_entities, num_relations, dim=64, norm=1, margin=2.0),
-        "DistMult": DistMult(num_entities, num_relations, dim=64, reg_weight=1e-3),
-        "RotatE": RotatE(num_entities, num_relations, dim=64, margin=3.0),
-    }
-
-    results = {
-        name: train_and_eval(model, train_ids, test_ids, all_true_set, num_entities, device, epochs=600)
-        for name, model in models.items()
-    }
-
-    print(f"{'Model':<10} | {'MRR':>6} | {'Hits@1':>6} | {'Hits@3':>6} | {'Hits@10':>7}")
-    print("-" * 48)
-    for name, m in results.items():
-        print(f"{name:<10} | {m['MRR']:>6.3f} | {m['Hits@1']:>6.3f} | {m['Hits@3']:>6.3f} | {m['Hits@10']:>7.3f}")
-
-    print("\nFiltered MRR by Relation Pattern:")
-    test_rel_ids = sorted({r for _, r, _ in test_ids})
-    header = f"{'Relation (Pattern)':<22} | " + " | ".join(f"{name:>8}" for name in models)
-    print(header)
-    print("-" * len(header))
-    for r_id in test_rel_ids:
-        row = f"{id2rel[r_id]:<22} | " + " | ".join(
-            f"{results[name]['per_rel_mrr'][r_id]:>8.3f}" for name in models
-        )
-        print(row)
+    main()
