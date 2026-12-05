@@ -1,5 +1,5 @@
 """
-KG embedding benchmark: TransE, DistMult, RotatE (+ TorusE-L1) on controlled relation patterns.
+KG embedding benchmark: TransE, DistMult, RotatE on controlled relation patterns.
 
 Checks included:
 - Negative sampling avoids TRAIN triples only (no test leakage).
@@ -91,25 +91,6 @@ class RotatE(nn.Module):
         d_re = h_re * r_re - h_im * r_im - t_re
         d_im = h_re * r_im + h_im * r_re - t_im
         return -torch.sqrt(d_re.pow(2) + d_im.pow(2) + 1e-9).sum(dim=-1)
-
-    def loss(self, pos, neg):
-        return margin_loss(self, pos, neg, self.margin)
-
-
-class TorusE(nn.Module):
-    """Simplified TorusE: L1 distance on the torus [0,1)^d (not the paper's exact training setup)."""
-
-    def __init__(self, n_ent, n_rel, dim=64, margin=2.0):
-        super().__init__()
-        self.margin = margin
-        self.ent_emb = nn.Embedding(n_ent, dim)
-        self.rel_emb = nn.Embedding(n_rel, dim)
-        nn.init.uniform_(self.ent_emb.weight, 0.0, 1.0)
-        nn.init.uniform_(self.rel_emb.weight, 0.0, 1.0)
-
-    def score(self, h, r, t):
-        x = torch.remainder(self.ent_emb(h) + self.rel_emb(r) - self.ent_emb(t), 1.0)
-        return -torch.minimum(x, 1.0 - x).sum(dim=-1)
 
     def loss(self, pos, neg):
         return margin_loss(self, pos, neg, self.margin)
@@ -301,7 +282,6 @@ MODELS = {
     "TransE": lambda E, R: TransE(E, R, dim=64, norm=1, margin=2.0),
     "DistMult": lambda E, R: DistMult(E, R, dim=64, reg_weight=1e-3),
     "RotatE": lambda E, R: RotatE(E, R, dim=64, margin=3.0),
-    "TorusE-L1": lambda E, R: TorusE(E, R, dim=64, margin=2.0),
 }
 
 
